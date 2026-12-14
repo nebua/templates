@@ -3,12 +3,18 @@
 {{- if .Values.runtimeStorage }}
 {{- $runtime = .Values.runtimeStorage | b64dec | fromJson }}
 {{- end }}
-{{- /* A ReadWriteOnce volume attaches to one node only: a new pod on another node
-     would wait forever (Multi-Attach), so the old pod has to stop first. */}}
+{{- /* A ReadWriteOnce volume attaches to one node only, but every pod on that node
+     can mount it. An update starts the new pod next to the old one (same node), and
+     the old pod stops only once the new one is ready: no downtime, no detach/attach.
+     A database image is the exception: two copies writing the same data files
+     corrupt it, so its old pod stops first (Recreate). */}}
 {{- $rwo := false }}
 {{- range $runtime.volumes }}
 {{- if not .shared }}{{ $rwo = true }}{{ end }}
 {{- end }}
+{{- $databaseImage := regexMatch "^(bitnami-)?(postgres|postgresql|postgis|pgvector|timescaledb|mysql|mariadb|percona|mongo|mongodb|redis|valkey|keydb|dragonfly|elasticsearch|opensearch|clickhouse|clickhouse-server|cassandra|scylla|couchdb|couchbase|influxdb|neo4j|rabbitmq|minio|etcd|zookeeper|kafka|nats)([-_.].*)?$" (base (lower (default "" .Values.image.repository))) }}
+{{- $singleWriter := and $rwo $databaseImage }}
+{{- $sameNode := and $rwo (not $singleWriter) (not .Values.strategy) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,13 +28,13 @@ spec:
   {{- if .Values.strategy }}
   strategy:
     {{- toYaml .Values.strategy | nindent 4 }}
-  {{- else if $rwo }}
+  {{- else if $singleWriter }}
   strategy:
     type: Recreate
     rollingUpdate: null
   {{- else }}
   # A new pod replaces an old one only once it is ready: an image that can't be
-  # pulled leaves the old pods serving.
+  # pulled, or an app that never starts listening, leaves the old pods serving.
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -60,8 +66,9 @@ spec:
             matchLabels:
               app: {{ .Release.Name }}
       {{- end }}
-      {{- if .Values.workerNodesOnly }}
+      {{- if or .Values.workerNodesOnly $sameNode }}
       affinity:
+        {{- if .Values.workerNodesOnly }}
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
@@ -70,6 +77,20 @@ spec:
                     operator: DoesNotExist
                   - key: node-role.kubernetes.io/master
                     operator: DoesNotExist
+        {{- end }}
+        {{- if $sameNode }}
+        # Next to the running pod, where the ReadWriteOnce volume is already
+        # attached. Preferred, not required: if that node dies, the replacement
+        # must still be able to start elsewhere.
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: {{ .Release.Name }}
+        {{- end }}
       {{- end }}
       {{- $hasRegistryToken := and .Values.registry (ne (default "" .Values.registry.token) "") -}}
       {{- $registrySecretName := default (printf "%s-registry-credentials" .Release.Name) .Values.registry.secretName -}}
@@ -138,6 +159,14 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if and .Values.ingress.enabled (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) }}
+          # The ingress keeps sending to a stopping pod for a moment after it is
+          # removed from the Service: keep serving those requests before stopping.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          {{- end }}
           {{- with $runtime.volumes }}
           volumeMounts:
             {{- range . }}
@@ -159,6 +188,16 @@ spec:
             initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
             periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds | default 1 }}
+          {{- else if .Values.ingress.enabled }}
+          # Without a health path: ready once the app accepts connections on its
+          # port, so an update never sends visitors to a pod that is still
+          # starting (migrations, build-on-start).
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.containerPort | default .Values.service.port }}
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 3
           {{- end }}
           {{- if .Values.livenessProbe.enabled }}
           livenessProbe:

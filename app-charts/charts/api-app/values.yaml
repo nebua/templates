@@ -1,8 +1,9 @@
 replicaCount: 1
 
-# Empty = chosen from the volumes: Recreate when a ReadWriteOnce volume is
-# mounted, otherwise RollingUpdate that only removes an old pod once a new one
-# is ready. Set to override, e.g. {type: Recreate}.
+# Empty = RollingUpdate that only removes an old pod once a new one is ready.
+# With a ReadWriteOnce volume the new pod starts on the same node (the volume
+# stays attached); a database image with one gets Recreate instead, so two
+# copies never write the same data files. Set to override, e.g. {type: Recreate}.
 strategy: {}
 
 # Created when replicaCount > 1.
